@@ -6,21 +6,27 @@
   "scripts": {
     "start": "node --disable-warning=ExperimentalWarning server.js",
     "dev": "node --disable-warning=ExperimentalWarning --watch server.js",
-    "seed": "node --disable-warning=ExperimentalWarning -e \"require('./seed').seedIfEmpty()\"",
+    "seed": "node --disable-warning=ExperimentalWarning -e \"require('./seed').seedIfEmpty().then(r=>console.log('seeded:',r)).catch(e=>{console.error(e);process.exit(1)})\"",
     "jira:setup": "node jira-setup.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "bcryptjs": "^2.4.3",
+    "connect-pg-simple": "^10.0.0",
     "ejs": "^3.1.10",
     "express": "^5.3.0",
     "express-session": "^1.19.0",
     "fflate": "^0.8.3",
     "multer": "^2.5.0",
     "nodemailer": "^10.6.0",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4"
   }
 }

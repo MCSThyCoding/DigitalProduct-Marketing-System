@@ -32,7 +32,7 @@
               <td><%= payment.product_title %></td>
               <td><%= formatMoney(payment.total_cents) %></td>
               <td><%= payment.payment_option === 'cash' ? 'Cash' : 'Manual' %></td>
-              <td><%= payment.created_at %></td>
+              <td><%= formatDate(payment.created_at) %></td>
               <td class="actions">
                 <form method="POST" action="/admin/manual-payments/<%= payment.id %>/approve">
                   <button class="button primary small" type="submit">Approve</button>

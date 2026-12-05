@@ -55,25 +55,28 @@ function writeSeedFile(filename, content, extension) {
   fs.writeFileSync(path.join(UPLOAD_DIR, storedName), content);
   return {
     filePath: path.join('storage', 'uploads', storedName),
-    storedName,
-    size: content.length
+    originalName: filename,
+    size: content.length,
+    mimeType: null
   };
 }
 
-function insertUser({ name, email, password, role }) {
-  const result = db.prepare(`
+async function insertUser({ name, email, password, role }) {
+  const row = await db.get(`
     INSERT INTO users (name, email, password_hash, role, status)
-    VALUES (?, ?, ?, ?, 'active')
-  `).run(name, email.toLowerCase(), bcrypt.hashSync(password, 10), role);
-  return Number(result.lastInsertRowid);
+    VALUES ($1, $2, $3, $4, 'active')
+    RETURNING id
+  `, [name, email.toLowerCase(), bcrypt.hashSync(password, 10), role]);
+  return row.id;
 }
 
-function insertProduct({ creatorId, title, description, priceCents, category, file, status }) {
-  const result = db.prepare(`
+async function insertProduct({ creatorId, title, description, priceCents, category, file, status }) {
+  const row = await db.get(`
     INSERT INTO products
       (creator_id, title, description, price_cents, category, file_path, original_filename, file_size, mime_type, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    RETURNING id
+  `, [
     creatorId,
     title,
     description,
@@ -84,27 +87,26 @@ function insertProduct({ creatorId, title, description, priceCents, category, fi
     file.size,
     file.mimeType || null,
     status
-  );
-  return Number(result.lastInsertRowid);
+  ]);
+  return row.id;
 }
 
-function insertOrder({ orderNumber, buyerId, couponCode = null, items, discountCents = 0 }) {
+async function insertOrder({ orderNumber, buyerId, couponCode = null, items, discountCents = 0 }) {
   const subtotal = items.reduce((sum, item) => sum + item.priceCents, 0);
-  const order = db.prepare(`
+  const orderRow = await db.get(`
     INSERT INTO orders
       (order_number, buyer_id, coupon_code, subtotal_cents, discount_cents, total_cents, status)
-    VALUES (?, ?, ?, ?, ?, ?, 'completed')
-  `).run(orderNumber, buyerId, couponCode, subtotal, discountCents, subtotal - discountCents);
-  const orderId = Number(order.lastInsertRowid);
-
-  const itemStmt = db.prepare(`
-    INSERT INTO order_items
-      (order_id, product_id, product_title, creator_id, price_cents, file_path, original_filename, file_size)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+    VALUES ($1, $2, $3, $4, $5, $6, 'completed')
+    RETURNING id
+  `, [orderNumber, buyerId, couponCode, subtotal, discountCents, subtotal - discountCents]);
+  const orderId = orderRow.id;
 
   for (const item of items) {
-    itemStmt.run(
+    await db.run(`
+      INSERT INTO order_items
+        (order_id, product_id, product_title, creator_id, price_cents, file_path, original_filename, file_size)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [
       orderId,
       item.productId,
       item.productTitle,
@@ -113,22 +115,22 @@ function insertOrder({ orderNumber, buyerId, couponCode = null, items, discountC
       item.filePath || item.file_path,
       item.originalFilename || item.originalName || item.original_filename,
       item.fileSize ?? item.size ?? item.file_size ?? 0
-    );
+    ]);
   }
   return orderId;
 }
 
-function seedIfEmpty() {
-  const userCount = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+async function seedIfEmpty() {
+  const userCount = (await db.get('SELECT COUNT(*) AS count FROM users')).count;
   if (Number(userCount) > 0) return false;
 
-  const adminId = insertUser({ name: 'Admin', email: 'admin@demo.com', password: 'admin123', role: 'admin' });
-  const creatorAId = insertUser({ name: 'Creator A', email: 'creator@demo.com', password: 'creator123', role: 'creator' });
-  const creatorBId = insertUser({ name: 'Creator B', email: 'creator.b@demo.com', password: 'creator123', role: 'creator' });
-  const creatorCId = insertUser({ name: 'Creator C', email: 'creator.c@demo.com', password: 'creator123', role: 'creator' });
-  const buyerId = insertUser({ name: 'Demo Buyer', email: 'buyer@demo.com', password: 'buyer123', role: 'buyer' });
-  const buyer2Id = insertUser({ name: 'Alex Buyer', email: 'buyer.two@demo.com', password: 'password123', role: 'buyer' });
-  const buyer3Id = insertUser({ name: 'Sam Buyer', email: 'buyer.three@demo.com', password: 'password123', role: 'buyer' });
+  const adminId = await insertUser({ name: 'Admin', email: 'admin@demo.com', password: 'admin123', role: 'admin' });
+  const creatorAId = await insertUser({ name: 'Creator A', email: 'creator@demo.com', password: 'creator123', role: 'creator' });
+  const creatorBId = await insertUser({ name: 'Creator B', email: 'creator.b@demo.com', password: 'creator123', role: 'creator' });
+  const creatorCId = await insertUser({ name: 'Creator C', email: 'creator.c@demo.com', password: 'creator123', role: 'creator' });
+  const buyerId = await insertUser({ name: 'Demo Buyer', email: 'buyer@demo.com', password: 'buyer123', role: 'buyer' });
+  const buyer2Id = await insertUser({ name: 'Alex Buyer', email: 'buyer.two@demo.com', password: 'password123', role: 'buyer' });
+  const buyer3Id = await insertUser({ name: 'Sam Buyer', email: 'buyer.three@demo.com', password: 'password123', role: 'buyer' });
 
   const pitchDeck = {
     originalName: 'startup-pitch-deck.pdf',
@@ -174,7 +176,7 @@ function seedIfEmpty() {
     ...writeSeedFile('budget-tracker-template.txt', Buffer.from('Budget Tracker Template\nMonthly income, expenses, savings, and notes.\n'), '.txt')
   };
 
-  const pitchDeckId = insertProduct({
+  const pitchDeckId = await insertProduct({
     creatorId: creatorAId,
     title: 'Startup Pitch Deck',
     description: 'A clean startup pitch deck with editable slide copy for problem, solution, traction, and funding ask.',
@@ -184,7 +186,7 @@ function seedIfEmpty() {
     status: 'live'
   });
 
-  const reactStarterId = insertProduct({
+  const reactStarterId = await insertProduct({
     creatorId: creatorBId,
     title: 'React Admin Starter',
     description: 'A lightweight React starter with dashboard layout, reusable table and form components, and a setup guide.',
@@ -194,7 +196,7 @@ function seedIfEmpty() {
     status: 'live'
   });
 
-  const sqlEbookId = insertProduct({
+  const sqlEbookId = await insertProduct({
     creatorId: creatorCId,
     title: 'Intro to SQL E-book',
     description: 'A beginner ebook covering SELECT queries, joins, grouping, filtering, and common SQL patterns.',
@@ -204,7 +206,7 @@ function seedIfEmpty() {
     status: 'live'
   });
 
-  const swipeFileId = insertProduct({
+  const swipeFileId = await insertProduct({
     creatorId: creatorBId,
     title: 'Marketing Swipe File',
     description: 'A collection of headline formulas, email hooks, social posts, and call-to-action examples.',
@@ -214,7 +216,7 @@ function seedIfEmpty() {
     status: 'live'
   });
 
-  const budgetTrackerId = insertProduct({
+  const budgetTrackerId = await insertProduct({
     creatorId: creatorAId,
     title: 'Budget Tracker Template',
     description: 'A simple budget planner template for tracking monthly income, expenses, savings, and notes.',
@@ -224,25 +226,25 @@ function seedIfEmpty() {
     status: 'pending'
   });
 
-  db.prepare(`INSERT INTO coupons (code, percent_off, creator_id, active) VALUES ('DISCOUNT20', 20, NULL, 1)`).run();
-  db.prepare(`INSERT INTO coupons (code, percent_off, creator_id, active) VALUES ('CREATOR10', 10, ?, 1)`).run(creatorAId);
+  await db.run(`INSERT INTO coupons (code, percent_off, creator_id, active) VALUES ('DISCOUNT20', 20, NULL, 1)`);
+  await db.run(`INSERT INTO coupons (code, percent_off, creator_id, active) VALUES ('CREATOR10', 10, $1, 1)`, [creatorAId]);
 
-  insertOrder({
+  await insertOrder({
     orderNumber: 1001,
     buyerId: buyer2Id,
     items: [{ productId: reactStarterId, productTitle: 'React Admin Starter', creatorId: creatorBId, priceCents: 1900, ...reactStarter }]
   });
-  insertOrder({
+  await insertOrder({
     orderNumber: 1002,
     buyerId: buyer3Id,
     items: [{ productId: sqlEbookId, productTitle: 'Intro to SQL E-book', creatorId: creatorCId, priceCents: 1200, ...sqlEbook }]
   });
-  insertOrder({
+  await insertOrder({
     orderNumber: 1003,
     buyerId: buyerId,
     items: [{ productId: swipeFileId, productTitle: 'Marketing Swipe File', creatorId: creatorBId, priceCents: 700, ...swipeFile }]
   });
-  insertOrder({
+  await insertOrder({
     orderNumber: 1004,
     buyerId: buyer2Id,
     couponCode: 'DISCOUNT20',
@@ -250,9 +252,9 @@ function seedIfEmpty() {
     items: [{ productId: pitchDeckId, productTitle: 'Startup Pitch Deck', creatorId: creatorAId, priceCents: 900, ...pitchDeck }]
   });
 
-  db.prepare(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES (?, ?, 5, 'Clean structure, easy to start.')`).run(reactStarterId, buyer2Id);
-  db.prepare(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES (?, ?, 4, 'Great for beginners. I wish it had more exercises.')`).run(sqlEbookId, buyer3Id);
-  db.prepare(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES (?, ?, 5, 'The swipe file saved me hours of writing.')`).run(swipeFileId, buyerId);
+  await db.run(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES ($1, $2, 5, 'Clean structure, easy to start.')`, [reactStarterId, buyer2Id]);
+  await db.run(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES ($1, $2, 4, 'Great for beginners. I wish it had more exercises.')`, [sqlEbookId, buyer3Id]);
+  await db.run(`INSERT INTO reviews (product_id, user_id, rating, comment) VALUES ($1, $2, 5, 'The swipe file saved me hours of writing.')`, [swipeFileId, buyerId]);
 
   return true;
 }

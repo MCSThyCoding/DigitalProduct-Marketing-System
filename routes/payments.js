@@ -17,7 +17,7 @@ function checkoutRedirect(checkout, provider = '') {
 }
 
 function checkoutProduct(productId) {
-  return db.prepare('SELECT id, title, price_cents FROM products WHERE id = ?').get(productId) || null;
+  return db.get('SELECT id, title, price_cents FROM products WHERE id = $1', [productId]);
 }
 
 function lanIPv4() {
@@ -49,9 +49,9 @@ async function demoQrDataUrl(req, checkout) {
   return { scanUrl, qrDataUrl };
 }
 
-function demoCheckoutOrNull(req, res) {
+async function demoCheckoutOrNull(req, res) {
   const token = String(req.query.checkout || '');
-  const checkout = payments.getCheckoutByToken(token);
+  const checkout = await payments.getCheckoutByToken(token);
   if (!checkout || checkout.provider !== 'demo') {
     flash(req, 'error', 'Card payment session not found.');
     res.redirect('/products');
@@ -65,45 +65,53 @@ function demoCheckoutOrNull(req, res) {
   return checkout;
 }
 
-router.get('/payments/cancel', requireAuth, (req, res) => {
-  const token = String(req.query.checkout || '');
-  const provider = String(req.query.provider || '');
-  const checkout = payments.cancelCheckoutByToken(token, { userId: req.user.id, isAdmin: req.user.role === 'admin' });
+router.get('/payments/cancel', requireAuth, async (req, res, next) => {
+  try {
+    const token = String(req.query.checkout || '');
+    const provider = String(req.query.provider || '');
+    const checkout = await payments.cancelCheckoutByToken(token, { userId: req.user.id, isAdmin: req.user.role === 'admin' });
 
-  if (!checkout) {
-    flash(req, 'error', 'Payment was cancelled or the checkout session was not found.');
-    return res.redirect('/products');
+    if (!checkout) {
+      flash(req, 'error', 'Payment was cancelled or the checkout session was not found.');
+      return res.redirect('/products');
+    }
+
+    flash(req, provider === 'aba' ? 'info' : 'error', 'Payment was cancelled. No charge was completed.');
+    res.redirect(checkoutRedirect(checkout, provider));
+  } catch (error) {
+    next(error);
   }
-
-  flash(req, provider === 'aba' ? 'info' : 'error', 'Payment was cancelled. No charge was completed.');
-  res.redirect(checkoutRedirect(checkout, provider));
 });
 
-router.get('/payments/manual/awaiting', requireAuth, (req, res) => {
-  const token = String(req.query.checkout || '');
-  const checkout = payments.getCheckoutByToken(token);
+router.get('/payments/manual/awaiting', requireAuth, async (req, res, next) => {
+  try {
+    const token = String(req.query.checkout || '');
+    const checkout = await payments.getCheckoutByToken(token);
 
-  if (!checkout || checkout.provider !== 'manual') {
-    flash(req, 'error', 'Manual payment request not found.');
-    return res.redirect('/products');
-  }
-  if (Number(checkout.buyer_id) !== Number(req.user.id) && req.user.role !== 'admin') {
-    flash(req, 'error', 'You do not have access to this checkout.');
-    return res.redirect('/products');
-  }
+    if (!checkout || checkout.provider !== 'manual') {
+      flash(req, 'error', 'Manual payment request not found.');
+      return res.redirect('/products');
+    }
+    if (Number(checkout.buyer_id) !== Number(req.user.id) && req.user.role !== 'admin') {
+      flash(req, 'error', 'You do not have access to this checkout.');
+      return res.redirect('/products');
+    }
 
-  const product = db.prepare('SELECT id, title, price_cents FROM products WHERE id = ?').get(checkout.product_id);
-  res.render('payment-pending', {
-    title: 'Manual payment pending',
-    checkout,
-    product,
-    formatMoney
-  });
+    const product = await db.get('SELECT id, title, price_cents FROM products WHERE id = $1', [checkout.product_id]);
+    res.render('payment-pending', {
+      title: 'Manual payment pending',
+      checkout,
+      product,
+      formatMoney
+    });
+  } catch (error) {
+    next(error);
+  }
 });
 
 router.get('/payments/demo/qr', requireAuth, async (req, res, next) => {
   try {
-    const checkout = demoCheckoutOrNull(req, res);
+    const checkout = await demoCheckoutOrNull(req, res);
     if (!checkout) return;
 
     if (checkout.status === 'completed') {
@@ -115,7 +123,7 @@ router.get('/payments/demo/qr', requireAuth, async (req, res, next) => {
       return res.redirect(checkoutRedirect(checkout));
     }
 
-    const product = checkoutProduct(checkout.product_id);
+    const product = await checkoutProduct(checkout.product_id);
     const { scanUrl, qrDataUrl } = await demoQrDataUrl(req, checkout);
     res.render('payment-qr', {
       title: 'Scan to pay',
@@ -130,56 +138,64 @@ router.get('/payments/demo/qr', requireAuth, async (req, res, next) => {
   }
 });
 
-router.get('/payments/demo/status', requireAuth, (req, res) => {
-  const checkout = payments.getCheckoutByToken(String(req.query.checkout || ''));
-  if (!checkout || checkout.provider !== 'demo') {
-    return res.status(404).json({ error: 'Payment session not found.' });
+router.get('/payments/demo/status', requireAuth, async (req, res, next) => {
+  try {
+    const checkout = await payments.getCheckoutByToken(String(req.query.checkout || ''));
+    if (!checkout || checkout.provider !== 'demo') {
+      return res.status(404).json({ error: 'Payment session not found.' });
+    }
+    if (Number(checkout.buyer_id) !== Number(req.user.id) && req.user.role !== 'admin') {
+      return res.status(403).json({ error: 'You do not have access to this checkout.' });
+    }
+    res.json({ status: checkout.status });
+  } catch (error) {
+    next(error);
   }
-  if (Number(checkout.buyer_id) !== Number(req.user.id) && req.user.role !== 'admin') {
-    return res.status(403).json({ error: 'You do not have access to this checkout.' });
-  }
-  res.json({ status: checkout.status });
 });
 
-function publicDemoCheckout(token) {
-  const checkout = payments.getCheckoutByToken(token);
+async function publicDemoCheckout(token) {
+  const checkout = await payments.getCheckoutByToken(token);
   if (!checkout || checkout.provider !== 'demo') return null;
   return checkout;
 }
 
-router.get('/payments/demo/scan', (req, res) => {
-  const checkout = publicDemoCheckout(String(req.query.checkout || ''));
-  if (!checkout) return res.status(404).render('error', { title: 'Payment link not found', message: 'This payment QR link is invalid or has expired.' });
+router.get('/payments/demo/scan', async (req, res, next) => {
+  try {
+    const checkout = await publicDemoCheckout(String(req.query.checkout || ''));
+    if (!checkout) return res.status(404).render('error', { title: 'Payment link not found', message: 'This payment QR link is invalid or has expired.' });
 
-  const product = checkoutProduct(checkout.product_id);
-  if (checkout.status === 'completed') {
-    return res.render('payment-complete', {
-      title: 'Payment complete',
+    const product = await checkoutProduct(checkout.product_id);
+    if (checkout.status === 'completed') {
+      return res.render('payment-complete', {
+        title: 'Payment complete',
+        checkout,
+        product,
+        formatMoney
+      });
+    }
+    if (!['created', 'pending'].includes(checkout.status)) {
+      return res.status(400).render('error', { title: 'Payment unavailable', message: 'This payment session is no longer valid.' });
+    }
+
+    res.render('payment-scan', {
+      title: 'Confirm card payment',
       checkout,
       product,
+      completeUrl: `/payments/demo/complete?checkout=${encodeURIComponent(checkout.token)}`,
       formatMoney
     });
+  } catch (error) {
+    next(error);
   }
-  if (!['created', 'pending'].includes(checkout.status)) {
-    return res.status(400).render('error', { title: 'Payment unavailable', message: 'This payment session is no longer valid.' });
-  }
-
-  res.render('payment-scan', {
-    title: 'Confirm card payment',
-    checkout,
-    product,
-    completeUrl: `/payments/demo/complete?checkout=${encodeURIComponent(checkout.token)}`,
-    formatMoney
-  });
 });
 
 router.get('/payments/demo/complete', async (req, res, next) => {
   try {
-    const checkout = publicDemoCheckout(String(req.query.checkout || ''));
+    const checkout = await publicDemoCheckout(String(req.query.checkout || ''));
     if (!checkout) return res.status(404).render('error', { title: 'Payment link not found', message: 'This payment QR link is invalid or has expired.' });
 
     const result = await payments.completeCheckoutByToken(checkout.token, { skipUserCheck: true });
-    const product = checkoutProduct(checkout.product_id);
+    const product = await checkoutProduct(checkout.product_id);
     if (result.ok) {
       return res.render('payment-complete', {
         title: 'Payment complete',
@@ -219,9 +235,9 @@ async function handlePaymentReturn(req, res, providerLabel) {
   res.redirect(result.checkout ? checkoutRedirect(result.checkout) : '/products');
 }
 
-router.get('/payments/demo/success', requireAuth, (req, res) => handlePaymentReturn(req, res, 'card'));
-router.get('/payments/stripe/success', requireAuth, (req, res) => handlePaymentReturn(req, res, 'Stripe'));
-router.get('/payments/aba/success', requireAuth, (req, res) => handlePaymentReturn(req, res, 'ABA PayWay'));
+router.get('/payments/demo/success', requireAuth, (req, res, next) => handlePaymentReturn(req, res, 'card').catch(next));
+router.get('/payments/stripe/success', requireAuth, (req, res, next) => handlePaymentReturn(req, res, 'Stripe').catch(next));
+router.get('/payments/aba/success', requireAuth, (req, res, next) => handlePaymentReturn(req, res, 'ABA PayWay').catch(next));
 
 function verifyStripeSignature(rawBody, signatureHeader, secret) {
   const parts = String(signatureHeader || '').split(',').map((part) => part.trim());
@@ -248,9 +264,9 @@ router.post('/payments/stripe/webhook', async (req, res) => {
   const event = JSON.parse(req.rawBody.toString());
   if (['checkout.session.completed', 'checkout.session.async_payment_succeeded'].includes(event.type)) {
     const session = event.data?.object || {};
-    let checkout = session.id ? payments.getCheckoutByProviderRef('stripe', session.id) : null;
+    let checkout = session.id ? await payments.getCheckoutByProviderRef('stripe', session.id) : null;
     if (!checkout && session.metadata?.checkout_id) {
-      checkout = payments.getCheckoutById(Number(session.metadata.checkout_id));
+      checkout = await payments.getCheckoutById(Number(session.metadata.checkout_id));
     }
     if (checkout) {
       await payments.completeCheckoutById(checkout.id, { skipUserCheck: true });
@@ -264,12 +280,12 @@ router.post('/payments/aba/callback', async (req, res) => {
   try {
     const tranId = String(req.body.tran_id || req.body.tranId || '');
     const returnParams = typeof req.body.return_params === 'string' ? req.body.return_params : '';
-    let checkout = tranId ? payments.getCheckoutByProviderRef('aba', tranId) : null;
+    let checkout = tranId ? await payments.getCheckoutByProviderRef('aba', tranId) : null;
 
     if (!checkout && returnParams) {
       try {
         const parsed = JSON.parse(returnParams);
-        checkout = parsed.checkout_token ? payments.getCheckoutByToken(parsed.checkout_token) : null;
+        checkout = parsed.checkout_token ? await payments.getCheckoutByToken(parsed.checkout_token) : null;
       } catch (_error) {
         checkout = null;
       }

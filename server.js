@@ -1,13 +1,14 @@
 try {
   process.loadEnvFile();
 } catch (_error) {
-  // .env is optional for local demo mode.
+  // .env is optional when env vars are provided by the platform.
 }
 
 const path = require('path');
 const express = require('express');
 const session = require('express-session');
 const { seedIfEmpty } = require('./seed');
+const { db } = require('./db');
 const { loadFlash, loadUser, flash } = require('./middleware');
 
 const authRoutes = require('./routes/auth');
@@ -16,8 +17,6 @@ const libraryRoutes = require('./routes/library');
 const creatorRoutes = require('./routes/creator');
 const adminRoutes = require('./routes/admin');
 const paymentRoutes = require('./routes/payments');
-
-seedIfEmpty();
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -33,11 +32,22 @@ app.use(express.json({
     req.rawBody = buf;
   }
 }));
+
+const PgSession = require('connect-pg-simple')(session);
+const sessionStore = process.env.DATABASE_URL
+  ? new PgSession({
+      pool: db.pool,
+      tableName: 'user_sessions',
+      createTableIfMissing: true
+    })
+  : undefined;
+
 app.use(session({
   name: 'connect.sid',
   secret: process.env.SESSION_SECRET || 'digital-products-marketplace-dev-secret',
   resave: false,
   saveUninitialized: false,
+  store: sessionStore,
   cookie: {
     httpOnly: true,
     sameSite: 'lax',
@@ -75,6 +85,17 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`Digital Products Marketplace running at http://localhost:${PORT}`);
-});
+if (require.main === module) {
+  (async () => {
+    try {
+      await seedIfEmpty();
+    } catch (error) {
+      console.error('Seed failed:', error.message);
+    }
+    app.listen(PORT, () => {
+      console.log(`Digital Products Marketplace running at http://localhost:${PORT}`);
+    });
+  })();
+}
+
+module.exports = app;

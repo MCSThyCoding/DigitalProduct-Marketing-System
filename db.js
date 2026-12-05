@@ -1,37 +1,38 @@
-const path = require('path');
-const fs = require('fs');
-const { DatabaseSync } = require('node:sqlite');
+const { Pool } = require('pg');
 
-const DB_PATH = process.env.DATABASE_PATH || path.join(__dirname, 'data', 'marketplace.db');
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+const connectionString = process.env.DATABASE_URL;
+if (!connectionString) {
+  console.error('DATABASE_URL is not set. Add your Neon connection string to .env');
+}
 
-const db = new DatabaseSync(DB_PATH);
+const pool = new Pool({
+  connectionString,
+  ssl: connectionString ? { rejectUnauthorized: false } : false,
+  max: 5
+});
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-
+const SCHEMA = `
   CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('buyer', 'creator', 'admin')),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'banned')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS coupons (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
     percent_off INTEGER NOT NULL CHECK (percent_off > 0 AND percent_off <= 100),
     creator_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     creator_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
@@ -42,12 +43,12 @@ db.exec(`
     file_size INTEGER NOT NULL DEFAULT 0,
     mime_type TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'live', 'removed')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS orders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     order_number INTEGER NOT NULL UNIQUE,
     buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     coupon_id INTEGER REFERENCES coupons(id) ON DELETE SET NULL,
@@ -58,11 +59,11 @@ db.exec(`
     payment_provider TEXT,
     payment_ref TEXT,
     status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'refunded')),
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS order_items (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
     product_title TEXT NOT NULL,
@@ -71,11 +72,11 @@ db.exec(`
     file_path TEXT NOT NULL,
     original_filename TEXT NOT NULL,
     file_size INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS pending_checkouts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     token TEXT NOT NULL UNIQUE,
     buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
@@ -89,29 +90,29 @@ db.exec(`
     payment_option TEXT,
     status TEXT NOT NULL DEFAULT 'created' CHECK (status IN ('created', 'pending', 'completed', 'failed', 'cancelled', 'duplicate')),
     completed_order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
 
   CREATE TABLE IF NOT EXISTS reviews (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     rating INTEGER NOT NULL CHECK (rating >= 1 AND rating <= 5),
     comment TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (product_id, user_id)
   );
 
   CREATE TABLE IF NOT EXISTS email_otps (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     email TEXT NOT NULL,
     code_hash TEXT NOT NULL,
     purpose TEXT NOT NULL DEFAULT 'register',
     payload TEXT,
-    expires_at TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (email, purpose)
   );
 
@@ -121,17 +122,62 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
   CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
   CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id);
-`);
+`;
 
-function ensureColumn(table, column, definition) {
-  const columns = db.prepare(`PRAGMA table_info(${table})`).all();
-  if (!columns.some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+let readyPromise = null;
+
+function init() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      await pool.query(SCHEMA);
+    })();
+  }
+  return readyPromise;
+}
+
+function exec(client, text, params) {
+  return (client || pool).query(text, params || []);
+}
+
+async function get(text, params = [], client = null) {
+  await init();
+  const result = await exec(client, text, params);
+  return result.rows[0] || null;
+}
+
+async function all(text, params = [], client = null) {
+  await init();
+  const result = await exec(client, text, params);
+  return result.rows;
+}
+
+async function run(text, params = [], client = null) {
+  await init();
+  const result = await exec(client, text, params);
+  return result;
+}
+
+async function tx(fn) {
+  await init();
+  const client = await pool.connect();
+  const t = {
+    get: (text, params = []) => client.query(text, params).then((r) => r.rows[0] || null),
+    all: (text, params = []) => client.query(text, params).then((r) => r.rows),
+    run: (text, params = []) => client.query(text, params)
+  };
+  try {
+    await client.query('BEGIN');
+    const value = await fn(t);
+    await client.query('COMMIT');
+    return value;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
   }
 }
 
-ensureColumn('orders', 'payment_provider', 'payment_provider TEXT');
-ensureColumn('orders', 'payment_ref', 'payment_ref TEXT');
-ensureColumn('pending_checkouts', 'payment_option', 'payment_option TEXT');
+const db = { get, all, run, tx, pool };
 
-module.exports = { db, DB_PATH };
+module.exports = { db, DB_PATH: null };

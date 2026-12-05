@@ -102,13 +102,14 @@ function isProviderEnabled(provider) {
   return availableProviders().some((item) => item.id === provider);
 }
 
-function createPendingCheckout({ buyerId, product, coupon, discountCents, totalCents, provider, paymentOption = null }) {
+async function createPendingCheckout({ buyerId, product, coupon, discountCents, totalCents, provider, paymentOption = null }) {
   const token = `chk_${crypto.randomUUID()}`;
-  const result = db.prepare(`
+  const row = await db.get(`
     INSERT INTO pending_checkouts
       (token, buyer_id, product_id, coupon_id, coupon_code, subtotal_cents, discount_cents, total_cents, provider, payment_option, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'created')
-  `).run(
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'created')
+    RETURNING id
+  `, [
     token,
     buyerId,
     product.id,
@@ -119,29 +120,28 @@ function createPendingCheckout({ buyerId, product, coupon, discountCents, totalC
     totalCents,
     provider,
     paymentOption || null
-  );
-  return getCheckoutById(Number(result.lastInsertRowid));
+  ]);
+  return getCheckoutById(row.id);
 }
 
 function getCheckoutById(id) {
-  return db.prepare('SELECT * FROM pending_checkouts WHERE id = ?').get(id) || null;
+  return db.get('SELECT * FROM pending_checkouts WHERE id = $1', [id]);
 }
 
 function getCheckoutByToken(token) {
-  return db.prepare('SELECT * FROM pending_checkouts WHERE token = ?').get(token) || null;
+  return db.get('SELECT * FROM pending_checkouts WHERE token = $1', [token]);
 }
 
 function getCheckoutByProviderRef(provider, providerRef) {
-  return db.prepare('SELECT * FROM pending_checkouts WHERE provider = ? AND provider_ref = ? ORDER BY id DESC LIMIT 1')
-    .get(provider, providerRef) || null;
+  return db.get('SELECT * FROM pending_checkouts WHERE provider = $1 AND provider_ref = $2 ORDER BY id DESC LIMIT 1', [provider, providerRef]);
 }
 
-function updateCheckout(id, fields) {
+async function updateCheckout(id, fields) {
   const keys = Object.keys(fields);
   if (keys.length === 0) return;
-  const assignments = keys.map((key) => `${key} = ?`).join(', ');
-  db.prepare(`UPDATE pending_checkouts SET ${assignments}, updated_at = datetime('now') WHERE id = ?`)
-    .run(...keys.map((key) => fields[key]), id);
+  const assignments = keys.map((key, index) => `${key} = $${index + 1}`).join(', ');
+  const params = [...keys.map((key) => fields[key]), id];
+  await db.run(`UPDATE pending_checkouts SET ${assignments}, updated_at = NOW() WHERE id = $${params.length}`, params);
 }
 
 async function stripeCreateSession(checkout, product, user, baseUrl) {
@@ -174,7 +174,7 @@ async function stripeCreateSession(checkout, product, user, baseUrl) {
   }
   if (!data.url || !data.id) throw new Error('Stripe did not return a checkout URL.');
 
-  updateCheckout(checkout.id, { provider_ref: data.id, status: 'pending' });
+  await updateCheckout(checkout.id, { provider_ref: data.id, status: 'pending' });
   return { type: 'redirect', url: data.url };
 }
 
@@ -283,7 +283,7 @@ async function abaCreateSession(checkout, product, user, baseUrl, paymentOption 
     if (!formFields[key]) delete formFields[key];
   });
 
-  updateCheckout(checkout.id, { provider_ref: tranId, status: 'pending' });
+  await updateCheckout(checkout.id, { provider_ref: tranId, status: 'pending' });
   return {
     type: 'form',
     action: `${config.baseUrl}/api/payment-gateway/v1/payments/purchase`,
@@ -291,15 +291,15 @@ async function abaCreateSession(checkout, product, user, baseUrl, paymentOption 
   };
 }
 
-function demoCreateSession(checkout, _product, _user, baseUrl) {
+async function demoCreateSession(checkout, _product, _user, baseUrl) {
   const ref = `demo_${checkout.token}`;
-  updateCheckout(checkout.id, { provider_ref: ref, status: 'pending' });
+  await updateCheckout(checkout.id, { provider_ref: ref, status: 'pending' });
   return { type: 'redirect', url: `${baseUrl}/payments/demo/qr?checkout=${checkout.token}` };
 }
 
-function manualCreateSession(checkout) {
+async function manualCreateSession(checkout) {
   const ref = `manual_${checkout.token}`;
-  updateCheckout(checkout.id, { provider_ref: ref, payment_option: checkout.payment_option || 'cash', status: 'pending' });
+  await updateCheckout(checkout.id, { provider_ref: ref, payment_option: checkout.payment_option || 'cash', status: 'pending' });
   return { type: 'manual' };
 }
 
@@ -378,54 +378,63 @@ async function verifyPayment(checkout) {
 }
 
 function productForOrder(productId) {
-  return db.prepare(`
+  return db.get(`
     SELECT p.*, u.name AS creator_name
     FROM products p
     JOIN users u ON u.id = p.creator_id
-    WHERE p.id = ?
-  `).get(productId);
+    WHERE p.id = $1
+  `, [productId]);
 }
 
 function hasCompletedPurchase(productId, buyerId) {
-  return Boolean(db.prepare(`
+  return db.get(`
     SELECT 1
     FROM order_items oi
     JOIN orders o ON o.id = oi.order_id
-    WHERE oi.product_id = ? AND o.buyer_id = ? AND o.status = 'completed'
+    WHERE oi.product_id = $1 AND o.buyer_id = $2 AND o.status = 'completed'
     LIMIT 1
-  `).get(productId, buyerId));
+  `, [productId, buyerId]).then(Boolean);
 }
 
-function fulfillCheckout(checkout, verification) {
-  const product = productForOrder(checkout.product_id);
-
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const current = getCheckoutById(checkout.id);
+async function fulfillCheckout(checkout, verification) {
+  return db.tx(async (t) => {
+    const current = await t.get('SELECT * FROM pending_checkouts WHERE id = $1', [checkout.id]);
     if (current.status === 'completed') {
-      db.exec('COMMIT');
       return { alreadyCompleted: true, orderId: current.completed_order_id, checkout: current };
     }
 
-    if (hasCompletedPurchase(checkout.product_id, checkout.buyer_id)) {
-      updateCheckout(checkout.id, { status: 'duplicate' });
-      db.exec('COMMIT');
-      return { duplicate: true, checkout: getCheckoutById(checkout.id) };
+    const owned = await t.get(`
+      SELECT 1
+      FROM order_items oi
+      JOIN orders o ON o.id = oi.order_id
+      WHERE oi.product_id = $1 AND o.buyer_id = $2 AND o.status = 'completed'
+      LIMIT 1
+    `, [checkout.product_id, checkout.buyer_id]);
+    if (owned) {
+      await t.run(`UPDATE pending_checkouts SET status = 'duplicate', updated_at = NOW() WHERE id = $1`, [checkout.id]);
+      return { duplicate: true, checkout: await t.get('SELECT * FROM pending_checkouts WHERE id = $1', [checkout.id]) };
     }
+
+    const product = await t.get(`
+      SELECT p.*, u.name AS creator_name
+      FROM products p
+      JOIN users u ON u.id = p.creator_id
+      WHERE p.id = $1
+    `, [checkout.product_id]);
 
     if (!product || product.status !== 'live') {
-      updateCheckout(checkout.id, { status: 'failed' });
-      db.exec('COMMIT');
-      return { failed: true, error: 'Product is no longer available.', checkout: getCheckoutById(checkout.id) };
+      await t.run(`UPDATE pending_checkouts SET status = 'failed', updated_at = NOW() WHERE id = $1`, [checkout.id]);
+      return { failed: true, error: 'Product is no longer available.', checkout: await t.get('SELECT * FROM pending_checkouts WHERE id = $1', [checkout.id]) };
     }
 
-    const nextOrder = db.prepare('SELECT COALESCE(MAX(order_number), 1000) + 1 AS next_order FROM orders').get().next_order;
-    const orderResult = db.prepare(`
+    const next = await t.get('SELECT COALESCE(MAX(order_number), 1000) + 1 AS next_order FROM orders');
+    const orderRow = await t.get(`
       INSERT INTO orders
         (order_number, buyer_id, coupon_id, coupon_code, subtotal_cents, discount_cents, total_cents, payment_provider, payment_ref, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed')
-    `).run(
-      Number(nextOrder),
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'completed')
+      RETURNING id
+    `, [
+      Number(next.next_order),
       checkout.buyer_id,
       checkout.coupon_id || null,
       checkout.coupon_code || null,
@@ -434,14 +443,14 @@ function fulfillCheckout(checkout, verification) {
       checkout.total_cents,
       checkout.provider,
       verification.paymentRef || checkout.provider_ref || null
-    );
-    const orderId = Number(orderResult.lastInsertRowid);
+    ]);
+    const orderId = orderRow.id;
 
-    db.prepare(`
+    await t.run(`
       INSERT INTO order_items
         (order_id, product_id, product_title, creator_id, price_cents, file_path, original_filename, file_size)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [
       orderId,
       product.id,
       product.title,
@@ -450,19 +459,15 @@ function fulfillCheckout(checkout, verification) {
       product.file_path,
       product.original_filename,
       product.file_size
-    );
+    ]);
 
-    updateCheckout(checkout.id, { status: 'completed', completed_order_id: orderId });
-    db.exec('COMMIT');
-    return { orderId, checkout: getCheckoutById(checkout.id) };
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+    await t.run(`UPDATE pending_checkouts SET status = 'completed', completed_order_id = $2, updated_at = NOW() WHERE id = $1`, [checkout.id, orderId]);
+    return { orderId, checkout: await t.get('SELECT * FROM pending_checkouts WHERE id = $1', [checkout.id]) };
+  });
 }
 
 async function completeCheckoutById(id, { userId = null, isAdmin = false, skipUserCheck = false } = {}) {
-  const checkout = getCheckoutById(id);
+  const checkout = await getCheckoutById(id);
   if (!checkout) return { ok: false, error: 'Checkout session not found.' };
 
   if (!skipUserCheck && userId && Number(checkout.buyer_id) !== Number(userId) && !isAdmin) {
@@ -484,30 +489,30 @@ async function completeCheckoutById(id, { userId = null, isAdmin = false, skipUs
 
   if (!verification.approved) {
     if (verification.failed) {
-      updateCheckout(checkout.id, { status: verification.status === 'cancelled' ? 'cancelled' : 'failed' });
+      await updateCheckout(checkout.id, { status: verification.status === 'cancelled' ? 'cancelled' : 'failed' });
     }
     return {
       ok: false,
       pending: Boolean(verification.pending),
       error: verification.status ? `Payment status: ${verification.status}` : 'Payment is not complete yet.',
-      checkout: getCheckoutById(checkout.id)
+      checkout: await getCheckoutById(checkout.id)
     };
   }
 
-  const result = fulfillCheckout(checkout, verification);
+  const result = await fulfillCheckout(checkout, verification);
   if (result.duplicate) return { ok: false, duplicate: true, error: 'You already own this product.', checkout: result.checkout };
   if (result.failed) return { ok: false, error: result.error, checkout: result.checkout };
   return { ok: true, orderId: result.orderId, alreadyCompleted: Boolean(result.alreadyCompleted), checkout: result.checkout };
 }
 
 async function completeCheckoutByToken(token, options = {}) {
-  const checkout = getCheckoutByToken(token);
+  const checkout = await getCheckoutByToken(token);
   if (!checkout) return { ok: false, error: 'Checkout session not found.' };
   return completeCheckoutById(checkout.id, options);
 }
 
-function approveManualCheckout(id) {
-  const checkout = getCheckoutById(id);
+async function approveManualCheckout(id) {
+  const checkout = await getCheckoutById(id);
   if (!checkout || checkout.provider !== 'manual') {
     return { ok: false, error: 'Manual checkout not found.' };
   }
@@ -518,7 +523,7 @@ function approveManualCheckout(id) {
     return { ok: false, error: 'This checkout is no longer pending.', checkout };
   }
 
-  const result = fulfillCheckout(checkout, { paymentRef: checkout.provider_ref || 'manual_approved' });
+  const result = await fulfillCheckout(checkout, { paymentRef: checkout.provider_ref || 'manual_approved' });
   if (result.duplicate) {
     return { ok: false, duplicate: true, error: 'Buyer already owns this product.', checkout: result.checkout };
   }
@@ -528,21 +533,21 @@ function approveManualCheckout(id) {
   return { ok: true, orderId: result.orderId, checkout: result.checkout };
 }
 
-function rejectManualCheckout(id) {
-  const checkout = getCheckoutById(id);
+async function rejectManualCheckout(id) {
+  const checkout = await getCheckoutById(id);
   if (!checkout || checkout.provider !== 'manual') return null;
   if (!['completed', 'failed', 'cancelled', 'duplicate'].includes(checkout.status)) {
-    updateCheckout(checkout.id, { status: 'cancelled' });
+    await updateCheckout(checkout.id, { status: 'cancelled' });
   }
   return getCheckoutById(checkout.id);
 }
 
-function cancelCheckoutByToken(token, { userId = null, isAdmin = false } = {}) {
-  const checkout = getCheckoutByToken(token);
+async function cancelCheckoutByToken(token, { userId = null, isAdmin = false } = {}) {
+  const checkout = await getCheckoutByToken(token);
   if (!checkout) return null;
   if (userId && Number(checkout.buyer_id) !== Number(userId) && !isAdmin) return null;
   if (!['completed', 'failed', 'cancelled', 'duplicate'].includes(checkout.status)) {
-    updateCheckout(checkout.id, { status: 'cancelled' });
+    await updateCheckout(checkout.id, { status: 'cancelled' });
   }
   return getCheckoutById(checkout.id);
 }

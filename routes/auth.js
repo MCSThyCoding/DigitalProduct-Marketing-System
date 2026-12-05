@@ -20,19 +20,19 @@ function generateOtpCode() {
   return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
 }
 
-function issueRegisterOtp(email, payload) {
+async function issueRegisterOtp(email, payload) {
   const code = generateOtpCode();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-  db.prepare(`
+  await db.run(`
     INSERT INTO email_otps (email, code_hash, purpose, payload, expires_at, attempts)
-    VALUES (?, ?, 'register', ?, ?, 0)
+    VALUES ($1, $2, 'register', $3, $4, 0)
     ON CONFLICT(email, purpose) DO UPDATE SET
-      code_hash = excluded.code_hash,
-      payload = excluded.payload,
-      expires_at = excluded.expires_at,
+      code_hash = EXCLUDED.code_hash,
+      payload = EXCLUDED.payload,
+      expires_at = EXCLUDED.expires_at,
       attempts = 0,
-      created_at = datetime('now')
-  `).run(email, otpCodeHash(code), JSON.stringify(payload), expiresAt);
+      created_at = NOW()
+  `, [email, otpCodeHash(code), JSON.stringify(payload), expiresAt]);
   return code;
 }
 
@@ -53,22 +53,26 @@ router.get('/', (req, res) => {
 
 router.get('/login', (req, res) => res.redirect('/'));
 
-router.post('/login', (req, res, next) => {
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const password = String(req.body.password || '');
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+router.post('/login', async (req, res, next) => {
+  try {
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const user = await db.get('SELECT * FROM users WHERE email = $1', [email]);
 
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    flash(req, 'error', 'Invalid email or password.');
-    return res.redirect('/');
+    if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+      flash(req, 'error', 'Invalid email or password.');
+      return res.redirect('/');
+    }
+
+    if (user.status === 'banned') {
+      flash(req, 'error', 'This account has been banned.');
+      return res.redirect('/');
+    }
+
+    setUserSession(req, res, next, user);
+  } catch (error) {
+    next(error);
   }
-
-  if (user.status === 'banned') {
-    flash(req, 'error', 'This account has been banned.');
-    return res.redirect('/');
-  }
-
-  setUserSession(req, res, next, user);
 });
 
 router.get('/register', (req, res) => {
@@ -92,18 +96,18 @@ router.post('/register', async (req, res, next) => {
     });
   }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-  if (existing) {
-    return res.status(400).render('register', {
-      title: 'Create Account',
-      values,
-      error: 'An account with that email already exists.'
-    });
-  }
-
   try {
+    const existing = await db.get('SELECT id FROM users WHERE email = $1', [email]);
+    if (existing) {
+      return res.status(400).render('register', {
+        title: 'Create Account',
+        values,
+        error: 'An account with that email already exists.'
+      });
+    }
+
     const payload = { name, passwordHash: bcrypt.hashSync(password, 10), role };
-    const code = issueRegisterOtp(email, payload);
+    const code = await issueRegisterOtp(email, payload);
     const result = await sendOtpEmail(email, code);
     res.render('verify-email', {
       title: 'Verify Email',
@@ -131,41 +135,42 @@ router.post('/verify-email', async (req, res, next) => {
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
     const code = String(req.body.code || '').trim();
-    const row = db.prepare(`
+    const row = await db.get(`
       SELECT * FROM email_otps
-      WHERE email = ? AND purpose = 'register'
+      WHERE email = $1 AND purpose = 'register'
       ORDER BY id DESC
       LIMIT 1
-    `).get(email);
+    `, [email]);
 
     if (!row) return renderVerify(req, res, { email, error: 'No verification code found. Please register again.' });
     if (new Date(row.expires_at).getTime() < Date.now()) {
-      db.prepare('DELETE FROM email_otps WHERE id = ?').run(row.id);
+      await db.run('DELETE FROM email_otps WHERE id = $1', [row.id]);
       return renderVerify(req, res, { email, error: 'That code expired. Please resend a new one.' });
     }
     if (Number(row.attempts) >= 5) {
-      db.prepare('DELETE FROM email_otps WHERE id = ?').run(row.id);
+      await db.run('DELETE FROM email_otps WHERE id = $1', [row.id]);
       return renderVerify(req, res, { email, error: 'Too many attempts. Please register again.' });
     }
     if (otpCodeHash(code) !== row.code_hash) {
-      db.prepare('UPDATE email_otps SET attempts = attempts + 1 WHERE id = ?').run(row.id);
+      await db.run('UPDATE email_otps SET attempts = attempts + 1 WHERE id = $1', [row.id]);
       return renderVerify(req, res, { email, error: 'Incorrect code. Please try again.' });
     }
 
     const payload = JSON.parse(row.payload || '{}');
-    const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const existing = await db.get('SELECT id FROM users WHERE email = $1', [email]);
     if (existing) {
-      db.prepare('DELETE FROM email_otps WHERE id = ?').run(row.id);
+      await db.run('DELETE FROM email_otps WHERE id = $1', [row.id]);
       return renderVerify(req, res, { email, error: 'An account with that email already exists.' });
     }
 
-    const result = db.prepare(`
+    const inserted = await db.get(`
       INSERT INTO users (name, email, password_hash, role, status)
-      VALUES (?, ?, ?, ?, 'active')
-    `).run(payload.name, email, payload.passwordHash, payload.role);
-    db.prepare('DELETE FROM email_otps WHERE id = ?').run(row.id);
+      VALUES ($1, $2, $3, $4, 'active')
+      RETURNING id
+    `, [payload.name, email, payload.passwordHash, payload.role]);
+    await db.run('DELETE FROM email_otps WHERE id = $1', [row.id]);
 
-    const user = db.prepare('SELECT id, name, email, role, status FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
+    const user = await db.get('SELECT id, name, email, role, status FROM users WHERE id = $1', [inserted.id]);
     setUserSession(req, res, next, user);
   } catch (error) {
     next(error);
@@ -175,16 +180,16 @@ router.post('/verify-email', async (req, res, next) => {
 router.post('/resend-otp', async (req, res, next) => {
   try {
     const email = String(req.body.email || '').trim().toLowerCase();
-    const row = db.prepare(`
+    const row = await db.get(`
       SELECT payload FROM email_otps
-      WHERE email = ? AND purpose = 'register'
+      WHERE email = $1 AND purpose = 'register'
       ORDER BY id DESC
       LIMIT 1
-    `).get(email);
+    `, [email]);
     if (!row) return renderVerify(req, res, { email, error: 'No pending registration found. Please register again.' });
 
     const payload = JSON.parse(row.payload || '{}');
-    const code = issueRegisterOtp(email, payload);
+    const code = await issueRegisterOtp(email, payload);
     const result = await sendOtpEmail(email, code);
     renderVerify(req, res, {
       email,

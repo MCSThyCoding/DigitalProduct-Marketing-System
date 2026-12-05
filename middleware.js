@@ -12,22 +12,26 @@ function loadFlash(req, res, next) {
   next();
 }
 
-function loadUser(req, res, next) {
-  req.user = null;
-  if (req.session.userId) {
-    req.user = db.prepare('SELECT id, name, email, role, status, created_at FROM users WHERE id = ?').get(req.session.userId) || null;
-    if (req.user && req.user.status === 'banned') {
-      req.session.destroy(() => {});
-      req.user = null;
+async function loadUser(req, res, next) {
+  try {
+    req.user = null;
+    if (req.session.userId) {
+      req.user = await db.get('SELECT id, name, email, role, status, created_at FROM users WHERE id = $1', [req.session.userId]);
+      if (req.user && req.user.status === 'banned') {
+        req.session.destroy(() => {});
+        req.user = null;
+      }
     }
+    res.locals.user = req.user;
+    res.locals.roleHome = roleHome;
+    res.locals.formatMoney = formatMoney;
+    res.locals.formatDate = formatDate;
+    res.locals.categoryIcon = categoryIcon;
+    res.locals.fileIcon = fileIcon;
+    next();
+  } catch (error) {
+    next(error);
   }
-  res.locals.user = req.user;
-  res.locals.roleHome = roleHome;
-  res.locals.formatMoney = formatMoney;
-  res.locals.formatDate = formatDate;
-  res.locals.categoryIcon = categoryIcon;
-  res.locals.fileIcon = fileIcon;
-  next();
 }
 
 function requireAuth(req, res, next) {
